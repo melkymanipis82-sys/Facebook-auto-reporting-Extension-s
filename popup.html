@@ -1,172 +1,514 @@
+
 <!DOCTYPE html>
 <html>
 <head>
-  <meta charset="utf-8" />
-  <title>FB Compliance Reporter</title>
-  <style>
-    body {
-      max-width: 480px;
-      margin: 40px auto;
-      font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
-      padding: 20px 24px;
-      color: #1c1c1c;
-      background: #fff;
-      border: 1px solid #eee;
-      border-radius: 10px;
-    }
-    h1 {
-      font-size: 18px;
-      margin: 0 0 10px 0;
-    }
-    .steps {
-      font-size: 12px;
-      color: #666;
-      margin-bottom: 14px;
-      line-height: 1.6;
-    }
-    .steps b { color: #333; }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FB Compliance Reporter</title>
 
-    label.field-label {
-      display: block;
-      font-size: 12px;
-      font-weight: 600;
-      color: #333;
-      margin: 14px 0 6px;
-    }
-    textarea#linksInput {
-      width: 100%;
-      box-sizing: border-box;
-      min-height: 90px;
-      resize: vertical;
-      font-family: inherit;
-      font-size: 12px;
-      padding: 8px;
-      border: 1px solid #ddd;
-      border-radius: 6px;
-    }
-    .hint {
-      font-size: 11px;
-      color: #999;
-      margin-top: 4px;
-    }
+<style>
+* {
+  box-sizing: border-box;
+}
 
-    #startBtn, #stopBtn {
-      width: 100%;
-      padding: 12px;
-      margin-top: 14px;
-      border: none;
-      border-radius: 8px;
-      font-size: 14px;
-      cursor: pointer;
-    }
-    #startBtn { background: #1877f2; color: white; }
-    #stopBtn { background: #b3261e; color: white; display: none; }
-    #tabInfo {
-      margin-top: 12px;
-      padding: 8px;
-      background: #f5f5f5;
-      border-radius: 6px;
-      font-size: 12px;
-      word-break: break-all;
-      display: none;
-    }
-    #progress {
-      font-size: 12px;
-      font-weight: 600;
-      color: #333;
-      margin-top: 10px;
-    }
-    #log {
-      margin-top: 8px;
-      max-height: 160px;
-      overflow-y: auto;
-      font-size: 11px;
-      border-top: 1px solid #eee;
-      padding-top: 6px;
-    }
-    .log-line { margin-bottom: 3px; }
-    .log-ok { color: #1a7a3e; }
-    .log-warn { color: #b8860b; }
-    .log-fail { color: #b3261e; }
-    .log-enforced { color: #3b5bdb; }
+body {
+  margin: 0;
+  width: 720px;
+  max-width: 100%;
+  min-width: 320px;
+  padding: 12px;
+  background: #05080d;
+  color: #d9eaff;
+  font-family: Consolas, monospace;
+}
 
-    .result-box { display: none; margin-top: 14px; }
-    .result-box .box-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 4px;
-    }
-    .result-box .box-head span { font-size: 12px; font-weight: 600; }
-    .result-box .copy-btn {
-      font-size: 11px;
-      padding: 4px 8px;
-      border-radius: 5px;
-      border: 1px solid #ccc;
-      background: #fafafa;
-      cursor: pointer;
-    }
-    .result-box textarea {
-      width: 100%;
-      box-sizing: border-box;
-      min-height: 70px;
-      font-size: 11px;
-      padding: 6px;
-      border: 1px solid #ddd;
-      border-radius: 6px;
-      resize: vertical;
-    }
-    #enforcedBox .box-head span { color: #3b5bdb; }
-    #profileBox .box-head span { color: #6c6c6c; }
-    #attentionBox .box-head span { color: #b3261e; }
-    #attentionBox textarea { min-height: 120px; }
-  </style>
+.window {
+  min-height: 545px;
+  display: grid;
+  grid-template-columns: 1.05fr 1fr;
+  background: #0b1b30;
+  border: 1px solid #25435b;
+  border-radius: 15px;
+  overflow: hidden;
+  box-shadow: 0 0 35px #00cfff12;
+}
+
+.topbar {
+  grid-column: 1 / -1;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 15px;
+  background: #0a1727;
+  border-bottom: 1px solid #1c354d;
+}
+
+.brand {
+  font-size: 10px;
+  letter-spacing: 4px;
+  color: #7196b4;
+}
+
+.brand::before {
+  content: "● ";
+  color: #53dfff;
+  text-shadow: 0 0 10px #53dfff;
+  animation: pulse 2s infinite;
+}
+
+.lights {
+  display: flex;
+  gap: 9px;
+}
+
+.light {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.yellow { background: #ffc94d; box-shadow: 0 0 8px #ffc94d; }
+.purple { background: #a78bfa; box-shadow: 0 0 8px #a78bfa; }
+.red { background: #ff566d; box-shadow: 0 0 8px #ff566d; }
+
+.visual {
+  position: relative;
+  min-height: 500px;
+  overflow: hidden;
+  background: #101b29;
+  border-right: 1px solid #25435b;
+}
+
+.visual img {
+  width: 100%;
+  height: 100%;
+  min-height: 500px;
+  object-fit: cover;
+  object-position: center;
+  position: absolute;
+  inset: 0;
+  filter: brightness(.78) saturate(.9);
+}
+
+.visual::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    transparent 40%,
+    #06101ce8 100%
+  );
+  pointer-events: none;
+}
+
+.visual-content {
+  position: absolute;
+  z-index: 2;
+  bottom: 20px;
+  left: 17px;
+  right: 12px;
+}
+
+.visual-label {
+  font-size: 9px;
+  letter-spacing: 4px;
+  color: #67dfff;
+  margin-bottom: 10px;
+}
+
+.visual-title {
+  font-size: 13px;
+  font-weight: bold;
+  color: #e4f5ff;
+  letter-spacing: 1px;
+  line-height: 1.7;
+}
+
+.dashboard {
+  padding: 22px 19px;
+  min-width: 0;
+  background: linear-gradient(145deg, #10243b, #0b192c);
+}
+
+.heading {
+  font-size: 24px;
+  letter-spacing: 2px;
+  color: #e4f3ff;
+  margin-bottom: 3px;
+}
+
+.version {
+  font-size: 19px;
+  font-weight: bold;
+  color: #56dfff;
+  text-shadow: 0 0 12px #56dfff66;
+}
+
+.status {
+  float: right;
+  font-size: 9px;
+  line-height: 2;
+  color: #7893ac;
+  text-align: right;
+}
+
+.status span {
+  color: #57e5b1;
+}
+
+.subtitle {
+  font-size: 9px;
+  letter-spacing: 4px;
+  color: #66849f;
+  margin-top: 14px;
+  margin-bottom: 24px;
+}
+
+.section-title {
+  font-size: 9px;
+  color: #78a1bd;
+  letter-spacing: 2px;
+  margin-bottom: 10px;
+}
+
+label.field-label {
+  display: block;
+  color: #85a9c7;
+  font-size: 9px;
+  letter-spacing: 1px;
+  margin: 13px 0 7px;
+}
+
+textarea#linksInput {
+  width: 100%;
+  height: 95px;
+  resize: vertical;
+  background: #071322;
+  border: 1px solid #24435e;
+  border-radius: 8px;
+  padding: 11px;
+  outline: none;
+  color: #a9eaff;
+  font: 11px Consolas, monospace;
+  transition: .25s;
+}
+
+textarea#linksInput:focus {
+  border-color: #54dfff;
+  box-shadow: 0 0 12px #54dfff25;
+}
+
+textarea::placeholder {
+  color: #526d85;
+}
+
+.hint {
+  font-size: 9px;
+  line-height: 1.6;
+  color: #718aa0;
+  margin-top: 8px;
+}
+
+.actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+#startBtn, #stopBtn {
+  flex: 1;
+  min-width: 0;
+  padding: 12px 5px;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: bold;
+  letter-spacing: 1px;
+  cursor: pointer;
+  transition: .25s;
+}
+
+#startBtn {
+  background: linear-gradient(110deg, #52dfff, #5d9eff);
+  border: 1px solid #7beaff;
+  color: #06172a;
+  box-shadow: 0 0 15px #52dfff30;
+}
+
+#startBtn:hover {
+  box-shadow: 0 0 22px #52dfff88;
+  transform: translateY(-2px);
+}
+
+#stopBtn {
+  display: none;
+  color: #ff8399;
+  background: #302033;
+  border: 1px solid #a54b70;
+}
+
+#stopBtn:hover {
+  background: #492438;
+  box-shadow: 0 0 15px #ff547733;
+}
+
+#tabInfo {
+  display: none;
+  margin-top: 13px;
+  padding: 9px;
+  background: #071322;
+  border: 1px solid #24435e;
+  border-radius: 6px;
+  color: #7beaff;
+  font-size: 10px;
+  word-break: break-all;
+}
+
+#progress {
+  margin-top: 14px;
+  font-size: 10px;
+  color: #62e5ff;
+  font-weight: bold;
+}
+
+#log {
+  margin-top: 10px;
+  max-height: 105px;
+  overflow-y: auto;
+  padding: 10px;
+  background: #071322;
+  border: 1px solid #1c354d;
+  border-radius: 7px;
+  font-size: 9px;
+  line-height: 1.8;
+  color: #9ab5cb;
+}
+
+#log::-webkit-scrollbar {
+  width: 4px;
+}
+
+#log::-webkit-scrollbar-thumb {
+  background: #48cfee;
+  border-radius: 5px;
+}
+
+.log-line { margin-bottom: 3px; }
+.log-ok { color: #55e6b1; }
+.log-warn { color: #ffc95c; }
+.log-fail { color: #ff6b80; }
+.log-enforced { color: #8f9fff; }
+
+.result-box {
+  display: none;
+  margin-top: 12px;
+  padding: 10px;
+  background: #0b1c30;
+  border: 1px solid #294760;
+  border-radius: 7px;
+}
+
+.result-box .box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.result-box .box-head span {
+  font-size: 9px;
+  font-weight: bold;
+  letter-spacing: 1px;
+}
+
+.result-box .copy-btn {
+  background: #102941;
+  border: 1px solid #37617f;
+  color: #68dcff;
+  padding: 6px 9px;
+  border-radius: 5px;
+  font: 9px Consolas, monospace;
+  cursor: pointer;
+}
+
+.result-box .copy-btn:hover {
+  background: #174466;
+}
+
+.result-box textarea {
+  width: 100%;
+  min-height: 60px;
+  resize: vertical;
+  background: #071322;
+  border: 1px solid #25435b;
+  border-radius: 5px;
+  color: #b9dcf2;
+  padding: 8px;
+  font: 10px Consolas, monospace;
+}
+
+#enforcedBox .box-head span { color: #91a8ff; }
+#profileBox .box-head span { color: #a5c3d8; }
+#attentionBox .box-head span { color: #ff8094; }
+
+#attentionBox textarea {
+  min-height: 90px;
+}
+
+.footer {
+  margin-top: 20px;
+  padding-top: 12px;
+  border-top: 1px solid #203a53;
+  text-align: center;
+  font-size: 8px;
+  letter-spacing: 3px;
+  color: #58748d;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .45; }
+}
+
+@media (max-width: 580px) {
+  body {
+    width: 100%;
+    padding: 7px;
+  }
+
+  .window {
+    grid-template-columns: 1fr;
+  }
+
+  .visual {
+    min-height: 240px;
+    border-right: none;
+    border-bottom: 1px solid #25435b;
+  }
+
+  .visual img {
+    min-height: 240px;
+    max-height: 280px;
+    object-position: center 35%;
+  }
+
+  .dashboard {
+    padding: 18px;
+  }
+}
+</style>
 </head>
+
 <body>
-  <h1>FB Compliance Reporter</h1>
-  <div class="steps">
-    Per tab: <b>⋯</b> → <b>Report post</b> → <b>Selling or promoting restricted items</b> →
-    <b>Tobacco</b> → <b>Submit</b> → wait for <b>Done</b><br />
-    Every tab closes after processing, except enforced pages ("Content isn't available"),
-    which are left open.
-  </div>
 
-  <label class="field-label" for="linksInput">Links to process (optional)</label>
-  <textarea id="linksInput" placeholder="Paste Facebook post/listing links here, one per line.
-Leave blank to instead use whatever matching tabs are already open."></textarea>
-  <div class="hint">Pasted links are validated first -- anything that isn't a recognizable Facebook post/listing/marketplace link is skipped immediately (no tab opened). profile.php links and enforced pages each get their own box below; other skipped, not-found and failed links go together in one. Valid ones are opened one at a time, run through the flow, then closed (or left open if not confirmed).</div>
+<div class="window">
 
-  <button id="startBtn">Start auto-run</button>
-  <button id="stopBtn">Stop</button>
-
-  <div id="tabInfo"></div>
-  <div id="progress"></div>
-  <div id="log"></div>
-
-  <div class="result-box" id="enforcedBox">
-    <div class="box-head">
-      <span id="enforcedTitle">Enforced / no longer exists</span>
-      <button class="copy-btn" data-target="enforcedText">Copy</button>
+  <header class="topbar">
+    <div class="brand">CYBER TERMINAL</div>
+    <div class="lights">
+      <div class="light yellow"></div>
+      <div class="light purple"></div>
+      <div class="light red"></div>
     </div>
-    <textarea id="enforcedText" readonly></textarea>
-  </div>
+  </header>
 
-  <div class="result-box" id="profileBox">
-    <div class="box-head">
-      <span id="profileTitle">Profile links, not posts</span>
-      <button class="copy-btn" data-target="profileText">Copy</button>
+  <section class="visual">
+    <img
+      src="data:image/webp;base64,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"
+      alt="Cyberpunk anime character">
+
+    <div class="visual-content">
+      <div class="visual-label">VISUAL MODULE</div>
+      <div class="visual-title">
+        FB COMPLIANCE<br>
+        REPORTER SYSTEM
+      </div>
     </div>
-    <textarea id="profileText" readonly></textarea>
-  </div>
+  </section>
 
-  <div class="result-box" id="attentionBox">
-    <div class="box-head">
-      <span id="attentionTitle">Links not confirmed</span>
-      <button class="copy-btn" data-target="attentionText">Copy</button>
+  <main class="dashboard">
+
+    <div class="status">
+      SYSTEM: <span>ONLINE</span><br>
+      STATUS: <span>READY</span><br>
+      VERSION: <span>5.4</span>
     </div>
-    <textarea id="attentionText" readonly></textarea>
-  </div>
 
-  <script src="popup.js"></script>
+    <div class="heading">FB TOOL</div>
+    <div class="version">v5.4</div>
+
+    <div class="subtitle">SYSTEM TERMINAL</div>
+
+    <div class="section-title">TARGET CONFIGURATION</div>
+
+    <label class="field-label" for="linksInput">
+      FACEBOOK LINKS
+    </label>
+
+    <textarea id="linksInput"
+      placeholder="Paste Facebook post/listing links here, one per line.
+Leave blank to use matching open tabs."></textarea>
+
+    <div class="hint">
+      Pasted links are validated first. Invalid links are skipped.
+      Valid links are processed one at a time.
+    </div>
+
+    <div class="actions">
+      <button id="startBtn">EXECUTE</button>
+      <button id="stopBtn">ABORT</button>
+    </div>
+
+    <div id="tabInfo"></div>
+    <div id="progress"></div>
+
+    <div class="section-title" style="margin-top:20px">
+      EXECUTION LOG
+    </div>
+
+    <div id="log"></div>
+
+    <div class="result-box" id="enforcedBox">
+      <div class="box-head">
+        <span id="enforcedTitle">
+          ENFORCED / NO LONGER EXISTS
+        </span>
+        <button class="copy-btn"
+          data-target="enforcedText">COPY</button>
+      </div>
+      <textarea id="enforcedText" readonly></textarea>
+    </div>
+
+    <div class="result-box" id="profileBox">
+      <div class="box-head">
+        <span id="profileTitle">PROFILE LINKS</span>
+        <button class="copy-btn"
+          data-target="profileText">COPY</button>
+      </div>
+      <textarea id="profileText" readonly></textarea>
+    </div>
+
+    <div class="result-box" id="attentionBox">
+      <div class="box-head">
+        <span id="attentionTitle">LINKS NOT CONFIRMED</span>
+        <button class="copy-btn"
+          data-target="attentionText">COPY</button>
+      </div>
+      <textarea id="attentionText" readonly></textarea>
+    </div>
+
+    <div class="footer">
+      CYBER SYSTEMS // 2026
+    </div>
+
+  </main>
+
+</div>
+
+<script src="popup.js"></script>
+
 </body>
 </html>
