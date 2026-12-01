@@ -1,23 +1,37 @@
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
-// Each step is matched by visible text on screen; a missing step fails the run.
-//
-// v1.3: dropped the fixed trailing "Next" entry. FB doesn't always put a
-// "Next" screen in the same spot -- it can show up between the category and
-// sub-type screens, between sub-type and review, after Submit, or not at
-// all, and a screen that has one on one run may not on the next. A Next
-// button pinned to one fixed position in this list means every OTHER
-// position where FB actually shows one gets missed entirely -- which is the
-// "skipping the Next button" bug. Instead, waitForStepClickingThroughNext()
-// below watches for a "Next" button WHILE it waits for each of these
-// targets and clicks through as many as show up, so it no longer matters
-// where FB puts them.
-const REPORT_FLOW_STEPS = [
-  { text: "Report post", avoid: ["report post to group admins"] },
-  { text: "Selling or promoting restricted items" },
-  { text: "Tobacco" },
-  { text: "Submit" },
+// v1.14: fixed double runOnTab / waitForConfirmation, fixed escaped $ and ${
+// in regexes + template literals, fixed link normalizer.
+// Bawat entry: { label, category, subType }.
+// ---------------------------------------------------------------------------
+const REPORT_MODES = [
+  { label: "Selling restricted items → Tobacco",     category: "Selling or promoting restricted items", subType: "Tobacco" },
+  { label: "Selling restricted items → Weapons",     category: "Selling or promoting restricted items", subType: "Weapons" },
+  { label: "Selling restricted items → Drugs",       category: "Selling or promoting restricted items", subType: "Drugs" },
+  { label: "Selling restricted items → Alcohol",     category: "Selling or promoting restricted items", subType: "Alcohol" },
+  { label: "Selling restricted items → Gambling",    category: "Selling or promoting restricted items", subType: "Gambling" },
+  { label: "Selling restricted items → Animals",     category: "Selling or promoting restricted items", subType: "Animals" },
+  { label: "Bullying / harassment / abuse → Bullying or harassment", category: "Bullying, harassment or abuse", subType: "Bullying or harassment" },
+  { label: "Bullying / harassment / abuse → Sexual exploitation",    category: "Bullying, harassment or abuse", subType: "Seems like sexual exploitation" },
+  { label: "Bullying / harassment / abuse → Human trafficking",      category: "Bullying, harassment or abuse", subType: "Seems like human trafficking" },
+  { label: "Self-harm → Suicide or self-injury", category: "Suicide or self-harm", subType: "Suicide or self-injury" },
+  { label: "Self-harm → Eating disorder",         category: "Suicide or self-harm", subType: "Eating disorder" },
+  { label: "Violent content → Credible threat to safety", category: "Violent, hateful or disturbing content", subType: "Credible threat to safety" },
+  { label: "Violent content → Terrorism",        category: "Violent, hateful or disturbing content", subType: "Seems like terrorism" },
+  { label: "Violent content → Calling for violence", category: "Violent, hateful or disturbing content", subType: "Calling for violence" },
+  { label: "Violent content → Organized crime",  category: "Violent, hateful or disturbing content", subType: "Seems like organized crime" },
+  { label: "Violent content → Promoting hate",   category: "Violent, hateful or disturbing content", subType: "Promoting hate" },
+  { label: "Violent content → Violence / death / injury", category: "Violent, hateful or disturbing content", subType: "Showing violence, death or severe injury" },
+  { label: "Violent content → Animal abuse",     category: "Violent, hateful or disturbing content", subType: "Animal abuse" },
+  { label: "Adult content → Prostitution",       category: "Adult content", subType: "Seems like prostitution" },
+  { label: "Adult content → Nude images shared", category: "Adult content", subType: "My nude images have been shared" },
+  { label: "Adult content → Sexual exploitation", category: "Adult content", subType: "Seems like sexual exploitation" },
+  { label: "Adult content → Nudity or sexual activity", category: "Adult content", subType: "Nudity or sexual activity" },
+  { label: "Scam / fraud → Fraud or scam",       category: "Scam, fraud or false information", subType: "Fraud or scam" },
+  { label: "Scam / fraud → Sharing false information", category: "Scam, fraud or false information", subType: "Sharing false information" },
+  { label: "Scam / fraud → Spam",                category: "Scam, fraud or false information", subType: "Spam" },
+  { label: "Scam / fraud → Pretending to be a business", category: "Scam, fraud or false information", subType: "Pretending to be a business" },
 ];
 
 // Adjust these to match whatever you actually have open -- Marketplace
@@ -34,30 +48,7 @@ const TAB_URL_PATTERNS = [
 
 // Matches a real FB post/listing link -- used to validate pasted links so
 // obvious junk (wrong domain, profile links, typos) is skipped instantly
-// instead of burning a tab-open + 15s load-wait finding out the hard way.
-// Ported from the IG extension's IG_LINK_RE, widened to FB's several valid
-// link shapes (marketplace item, .../posts/, permalink.php, story.php,
-// photo(.php), /watch). Group posts get their own branch
-// (groups/<groupId>/posts|permalink/<postId>) since they have an extra
-// path segment before "posts" that the plain "<name>/posts/<id>" branch
-// doesn't account for -- without it, links like
-// facebook.com/groups/123/posts/456 were being flagged as invalid.
-//
-// groups/<groupId>/user/<userId> was briefly accepted in v1.5 on the
-// thinking that it's a real page worth checking rather than a throwaway
-// profile link. Reverted: that URL shape is a member's whole group-posts
-// page, not a single post, and just as often resolves to a normal profile
-// listing (its "..." menu only offers "Block", no "Report post") as it does
-// to a dead "content isn't available" page -- there's no way to tell which
-// from the URL alone, and the valid-page case isn't something this
-// post-reporting flow can act on anyway. So it's back to being auto-skipped
-// like other profile links, same as before v1.5.
-// v1.10: widened. Real post links were being rejected because of (a) missing
-// "https://" when pasted, (b) m./web./mbasic. hosts, (c) "photo/?fbid=" (slash
-// before the "?"), and (d) shapes that weren't listed at all (share/p|v|r,
-// reel, <name>/videos|photos, video.php). Links are now normalized to
-// https://www.facebook.com first (see normalizeFbLink), then tested here.
-// groups/<id>/user/<id> is still deliberately NOT accepted (see v1.7 note).
+// instead of burning a tab-open + load-wait finding out the hard way.
 const FB_LINK_RE = new RegExp(
   "^https://www\\.facebook\\.com/(" +
     [
@@ -85,7 +76,7 @@ const FB_PROFILE_RE = /^https:\/\/www\.facebook\.com\/profile\.php(\?|$)/i;
 // on a host the extension has permission for. Non-Facebook input is
 // returned unchanged (and then fails FB_LINK_RE).
 function normalizeFbLink(raw) {
-  let s = raw.trim().replace(/^[<"'(\[]+|[>"')\],.;]+$/g, "");
+  let s = raw.trim().replace(/^[<"'(]+|[>"'),.;]+$/g, "");
   if (!/^https?:\/\//i.test(s)) s = "https://" + s.replace(/^\/+/, "");
   try {
     const u = new URL(s);
@@ -98,22 +89,8 @@ function normalizeFbLink(raw) {
   return raw.trim();
 }
 
-// v1.2: dropped the old fixed OPEN_TAB_SETTLE_MS (5000ms) blind sleep --
-// every opened link now waits only as long as the tab actually takes to
-// finish loading (see waitForTabComplete), with this as just a safety cap
-// for pages that never fire "complete". Ported from the IG extension.
 const TAB_LOAD_TIMEOUT_MS = 15000;
-
-// v1.2: the confirmation wait doubles as the gap before the next tab, same
-// as the IG extension -- no separate fixed pause needed on top of it. This
-// small buffer is just for window/tab-focus switching to settle, not a
-// meaningful delay.
 const GAP_BETWEEN_TABS_MS = 300;
-// v1.4: this is now just a ceiling, not a mandatory sit-out -- see
-// waitForConfirmation(), which returns as soon as "Done" actually appears.
-// Raised from 2500 since a longer ceiling no longer costs any time on the
-// common case, only gives slow-loading confirmations more room before
-// giving up and leaving the tab open.
 const CONFIRM_WAIT_MS = 5000;
 
 let mode = "tabs"; // "tabs" (use already-open tabs) or "links" (open pasted links one at a time)
@@ -121,6 +98,9 @@ let queue = [];
 let currentIndex = -1;
 let stopRequested = false;
 const results = [];
+
+// Pinipili mula sa UI; default = index 0 (Tobacco). -1 = "All modes".
+let selectedMode = 0;
 
 const startBtn = document.getElementById("startBtn");
 const stopBtn = document.getElementById("stopBtn");
@@ -137,6 +117,28 @@ const profileTitle = document.getElementById("profileTitle");
 const attentionBox = document.getElementById("attentionBox");
 const attentionText = document.getElementById("attentionText");
 const attentionTitle = document.getElementById("attentionTitle");
+const modeSelect = document.getElementById("modeSelect");
+
+stopBtn.style.display = "none";
+tabInfo.style.display = "none";
+
+// Punuin ang dropdown mula sa REPORT_MODES + "All modes" option.
+if (modeSelect) {
+  const allOpt = document.createElement("option");
+  allOpt.value = "-1";
+  allOpt.textContent = "All modes (slow — reports every path)";
+  modeSelect.appendChild(allOpt);
+  REPORT_MODES.forEach((m, i) => {
+    const opt = document.createElement("option");
+    opt.value = String(i);
+    opt.textContent = m.label;
+    modeSelect.appendChild(opt);
+  });
+  modeSelect.value = String(selectedMode);
+  modeSelect.addEventListener("change", () => {
+    selectedMode = parseInt(modeSelect.value, 10);
+  });
+}
 
 progress.textContent = "Ready. Safe to switch to other tabs while this runs.";
 
@@ -170,8 +172,6 @@ function sleep(ms) {
 }
 
 // Splits pasted lines into valid FB post/listing URLs vs. everything else.
-// Ported from the IG extension's splitValidLinks -- invalid lines are
-// rejected up front and never get a tab opened for them.
 function splitValidLinks(raw) {
   const lines = raw
     .split(/[\r\n,]+/)
@@ -211,8 +211,6 @@ async function startAutoRun() {
       );
     }
 
-    // Invalid lines never get opened at all -- log + skip them immediately,
-    // same as the IG extension's up-front validation.
     for (const url of invalidLinks) {
       logResult(
         { url, title: url },
@@ -241,6 +239,7 @@ async function startAutoRun() {
   stopBtn.style.display = "block";
   tabInfo.style.display = "block";
   linksInput.disabled = true;
+  if (modeSelect) modeSelect.disabled = true;
 
   await runLoop();
 }
@@ -258,14 +257,9 @@ function openTab(url) {
   });
 }
 
-// v1.2: event-driven replacement for the old flat 5-second "just wait and
-// hope it loaded" sleep. Resolves as soon as Chrome reports the tab's load
-// as "complete" (or after TAB_LOAD_TIMEOUT_MS, whichever comes first), so a
-// fast-loading page doesn't sit around waiting out a fixed timer, and a slow
-// one still gets a real chance to finish instead of being cut off at 5s.
-// Ported from the IG extension's waitForTabComplete. The injected report-flow
-// script still does its own short settle-sleep afterward before it starts
-// hunting for elements, so this only removes DEAD time, not real margin.
+// Event-driven replacement for the old flat 5-second sleep. Resolves as
+// soon as Chrome reports the tab's load as "complete" (or after
+// TAB_LOAD_TIMEOUT_MS, whichever comes first).
 function waitForTabComplete(tabId, timeoutMs = TAB_LOAD_TIMEOUT_MS) {
   return new Promise((resolve) => {
     let done = false;
@@ -281,7 +275,6 @@ function waitForTabComplete(tabId, timeoutMs = TAB_LOAD_TIMEOUT_MS) {
       if (updatedTabId === tabId && info.status === "complete") finish();
     }
     chrome.tabs.onUpdated.addListener(listener);
-    // In case it already finished loading before we attached the listener.
     chrome.tabs
       .get(tabId)
       .then((t) => {
@@ -344,11 +337,26 @@ async function runLoop() {
 }
 
 async function runOnTab(tab) {
+  // Buuin ang step list base sa piniling mode.
+  // "All modes" (-1): i-loop lahat ng path. Kung isa lang: isang path lang.
+  const paths =
+    selectedMode < 0
+      ? REPORT_MODES.map((m) => [m.category, m.subType])
+      : [[REPORT_MODES[selectedMode].category, REPORT_MODES[selectedMode].subType]];
+
+  const steps = [];
+  for (const [cat, sub] of paths) {
+    steps.push({ text: "Report post", avoid: ["report post to group admins"], newPath: true });
+    steps.push({ text: cat });
+    steps.push({ text: sub });
+    steps.push({ text: "Submit" });
+  }
+
   try {
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: runReportFlowInPage,
-      args: [REPORT_FLOW_STEPS, CONFIRM_WAIT_MS],
+      args: [steps, CONFIRM_WAIT_MS],
     });
     return result;
   } catch (e) {
@@ -408,22 +416,15 @@ function finishRun() {
   startBtn.textContent = "Run again";
   tabInfo.style.display = "none";
   linksInput.disabled = false;
+  if (modeSelect) modeSelect.disabled = false;
 
   const confirmed = results.filter((r) => r.success && r.confirmed === true).length;
-  // Buckets (no link is counted twice):
-  //  profile  -- profile.php?id=... links, never opened.
-  //  skipped  -- other invalid links, never opened.
-  //  enforced -- "Content isn't available" page (tab left open).
-  //  notFound -- gone/private/already actioned.
-  //  failed   -- a required step (or the "..." menu) wasn't found, or
-  //              nothing confirmed after submitting.
   const profile = results.filter((r) => r.profile);
   const skipped = results.filter((r) => r.skipped && !r.profile);
   const enforced = results.filter((r) => !r.skipped && r.enforced);
   const notFound = results.filter((r) => !r.skipped && !r.enforced && r.notFound);
   const failed = results.filter((r) => !r.skipped && !r.enforced && !r.notFound && (!r.success || r.confirmed === false));
 
-  // One URL per line, duplicates removed. Per-link reasons stay in the log.
   const uniqueUrls = (list) => [...new Set(list.map((r) => r.url))];
 
   const enforcedUrls = uniqueUrls(enforced);
@@ -450,8 +451,8 @@ function finishRun() {
 
   const summary = `${confirmed} confirmed & closed, ${enforced.length} enforced (left open), ${profile.length} profile links, ${skipped.length} skipped, ${notFound.length} not found, ${failed.length} failed`;
   if (stopRequested) {
-    progress.textContent = `Stopped. ${summary} -- before stopping.`;
-  } else if (results.length === confirmed && confirmed > 0) {
+    progress.textContent = `Stopped. ${summary}.`;
+  } else if (confirmed > 0 && confirmed === results.length) {
     progress.textContent = `Done. All ${confirmed} report(s) confirmed & closed.`;
   } else {
     progress.textContent = `Done. ${summary}.`;
@@ -476,22 +477,10 @@ function runReportFlowInPage(steps, confirmWaitMs) {
   }
 
   async function realClick(matchedEl, expectedText) {
-    // Facebook often layers an invisible full-row "hit target" element on
-    // TOP of the visible text (rather than the text living inside that
-    // element), so dispatching events on the text's own ancestor chain can
-    // completely miss the real click handler. So: scroll the match into
-    // view, find whatever element is actually stacked on top at that
-    // screen position (exactly what a real click would hit), and click
-    // that instead.
-    //
-    // BUT that coordinate lookup is exactly what can click the row ABOVE
-    // or BELOW the intended one -- if the list shifts even slightly
-    // between when we found matchedEl and when we click (a hover style, a
-    // re-render, a sub-pixel layout change), elementFromPoint silently
-    // lands on a neighboring row. So we only trust that coordinate-based
-    // guess if its own text actually matches what we meant to click;
-    // otherwise we fall back to the text-verified element we already
-    // found via findClickableByText.
+    // Scroll the match into view, find whatever element is actually stacked
+    // on top at that screen position (what a real click would hit), and click
+    // that. Coordinate lookup can land on a neighbouring row if the list
+    // shifts, so only trust it when its text still matches; else fall back.
     try {
       matchedEl.scrollIntoView({ block: "center", inline: "center" });
     } catch (e) {}
@@ -509,29 +498,16 @@ function runReportFlowInPage(steps, confirmWaitMs) {
         if (!expectedText || textMatches(candidate, expectedText)) {
           target = candidate;
         }
-        // else: candidate's text doesn't match what we're trying to click
-        // (wrong row) -- keep target = matchedEl instead.
       }
     }
 
-    // Only ever dispatch ONE click, on whichever single element we've
-    // settled on above. Firing on both the coordinate-derived target AND
-    // the original matchedEl (a previous version of this script did) is
-    // risky whenever one is a descendant of the other: the second dispatch
-    // bubbles back up through the very handler that already fired once,
-    // so a single intended click can double-activate a row -- for a
-    // toggle/expand-style row that can mean "select, then immediately
-    // re-collapse," which is exactly what was landing this back on the
-    // category screen instead of advancing.
     fireClick(target);
   }
 
   function fireClick(el) {
-    // A plain el.click() only fires the "click" event. Some of Facebook's
-    // report-flow rows are wired to pointerdown/mousedown instead (or in
-    // addition), so a synthetic click alone can silently do nothing -- the
-    // row highlights but never navigates. Dispatch the full real-interaction
-    // sequence at the element's actual on-screen position instead.
+    // A plain el.click() only fires "click". Some FB rows are wired to
+    // pointerdown/mousedown, so dispatch the full real-interaction sequence
+    // at the element's on-screen position.
     const rect = el.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
@@ -551,50 +527,22 @@ function runReportFlowInPage(steps, confirmWaitMs) {
     if (rect.width === 0 || rect.height === 0) return false;
     const style = window.getComputedStyle(el);
     if (style.visibility === "hidden" || style.display === "none") return false;
-
-    // v1.9: the checks above pass plenty of elements a real click could
-    // never land on -- Facebook's screen-reader-only accessibility labels
-    // (visually-hidden spans duplicating a menu item's text) and
-    // off-screen/pre-rendered menu clones both keep non-zero
-    // getBoundingClientRect() dimensions and normal visibility/display
-    // values. findClickableByText() sorts by shortest matching text first,
-    // so a bare "Report post" a11y span was regularly outranking the real
-    // menu row, getting "clicked" (a no-op, since nothing real is there),
-    // and letting the step report success -- which is what read as the
-    // flow "skipping" Report post: it never actually opened, so every step
-    // after it then failed to find its target.
-    //
-    // v1.9.1: checkOpacity and the viewport-bounds check below were too
-    // strict and started rejecting REAL targets -- the report-reason list
-    // ("Selling or promoting restricted items" etc.) is a scrollable
-    // panel, so a real row further down legitimately has
-    // rect.top > window.innerHeight until something scrolls it into view,
-    // and Facebook fades that panel in, so checkOpacity could catch it
-    // mid-transition. Dropped both; offsetParent + the 1x1px clip check
-    // still catch the original sr-only/clone problem without this
-    // collateral damage.
     if (typeof el.checkVisibility === "function") {
       if (!el.checkVisibility({ checkVisibilityCSS: true })) return false;
     }
     if (el.offsetParent === null && style.position !== "fixed") return false;
-    if (rect.width <= 1 && rect.height <= 1) return false; // classic visually-hidden 1x1px pattern
+    if (rect.width <= 1 && rect.height <= 1) return false; // visually-hidden 1x1px
     return true;
   }
 
   function getSearchRoot() {
-    // If a modal (like the post lightbox in your screenshot) is open, search
-    // only inside it -- otherwise a hidden/background copy of the same post
-    // sitting behind the modal can get matched first and short-circuit us.
+    // If a modal (post lightbox) is open, search only inside it -- otherwise a
+    // hidden/background copy of the same post behind the modal can match first.
     const dialogs = document.querySelectorAll('[role="dialog"]');
     if (dialogs.length) return dialogs[dialogs.length - 1];
     return document.body;
   }
 
-  // v1.2: tiered "..." detection ported from the IG extension (which was
-  // missing far fewer menu buttons than this used to). Keeps FB's original
-  // two label-based tiers, then adds IG's glyph-based and last-resort
-  // fallbacks underneath, so a missing/renamed aria-label no longer means
-  // an automatic failure.
   const MORE_LABEL_RE = /more options|actions for this post|more actions|post options/i;
 
   function svgLooksLikeDots(svg) {
@@ -620,8 +568,7 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       }
     }
 
-    // Tier 2: aria-label on the clickable element itself (covers bare
-    // "More" labels as well as the fuller phrases).
+    // Tier 2: aria-label on the clickable element itself.
     for (const s of scopes) {
       const labeled = s.querySelectorAll("[aria-label]");
       for (const el of labeled) {
@@ -645,12 +592,8 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       }
     }
 
-    // Tier 4: glyph-based -- a small, roughly-square icon-only button whose
-    // svg is built from three dots/circles. Catches locale changes or
-    // markup where the aria-label is missing/renamed entirely. Selector is
-    // widened beyond button/[role="button"] to div[tabindex] too -- group
-    // post pages have been seen using a plain focusable div as the trigger
-    // instead of a real button/role="button" element.
+    // Tier 4: glyph-based -- small, roughly-square icon-only button whose svg
+    // is built from three dots/circles.
     {
       const candidates = scope.querySelectorAll('button, [role="button"], div[tabindex]');
       for (const btn of candidates) {
@@ -659,18 +602,14 @@ function runReportFlowInPage(steps, confirmWaitMs) {
         if (rect.width < 12 || rect.width > 56 || rect.height < 12 || rect.height > 56) continue;
         if (Math.abs(rect.width - rect.height) > 12) continue; // roughly square
         const text = (btn.textContent || "").trim();
-        if (text.length > 2) continue; // icon-only, no visible label text
+        if (text.length > 2) continue; // icon-only
         const innerSvg = btn.querySelector("svg");
         if (svgLooksLikeDots(innerSvg)) return btn;
       }
     }
 
-    // Tier 5: aria-haspopup="menu" -- Facebook's React menu triggers are
-    // very often marked this way even when the aria-label is missing,
-    // renamed, or the icon has no inline svg at all (a background-image
-    // sprite instead of a <svg>, which defeats tiers 1/3/4 entirely).
-    // Prefer the smallest/icon-sized match closest to the post's own
-    // controls over a larger one.
+    // Tier 5: aria-haspopup="menu" -- React menu triggers often marked this
+    // way even when the aria-label is missing. Prefer smallest/closest.
     {
       const candidates = Array.from(scope.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="true"]')).filter(
         (el) => isVisible(el)
@@ -679,18 +618,13 @@ function runReportFlowInPage(steps, confirmWaitMs) {
         candidates.sort((a, b) => {
           const ra = a.getBoundingClientRect();
           const rb = b.getBoundingClientRect();
-          return ra.width * ra.height - rb.width * rb.height; // smallest (most icon-like) first
+          return ra.width * ra.height - rb.width * rb.height;
         });
         return candidates[0];
       }
     }
 
-    // Tier 6: last resort -- the rightmost empty-text icon button in the
-    // post's header/toolbar row (the "..." button conventionally sits at
-    // the end of that row). Restricted to a header/banner actually inside
-    // `scope` (the dialog, if one is open) so this can't accidentally
-    // grab a control from Facebook's site-wide top nav on a full-page
-    // permalink where scope has fallen back to document.body.
+    // Tier 6: last resort -- rightmost empty-text icon button in the header.
     if (scope !== document.body) {
       const header = scope.querySelector('[role="banner"], header') || scope;
       const headerButtons = Array.from(header.querySelectorAll('button, [role="button"], div[tabindex]')).filter((b) => {
@@ -707,13 +641,8 @@ function runReportFlowInPage(steps, confirmWaitMs) {
   }
 
   function rowSizedClickTarget(node) {
-    // Climb from the matched text node looking for the row's own clickable
-    // wrapper, but NEVER climb past something row-sized (a generous 90px
-    // cap). Without this cap, .closest() can skip right past a row that
-    // has no role/tabindex of its own and land on a much bigger ancestor
-    // -- in the worst case the whole dialog's outer focus-trap container,
-    // whose center point then sits near the MIDDLE row of the list rather
-    // than the intended one.
+    // Climb from the matched text looking for the row's clickable wrapper, but
+    // never climb past something row-sized (90px cap).
     const ROW_HEIGHT_CAP = 90;
     let el = node;
     let bestFit = node;
@@ -723,41 +652,16 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       if (rect.height > ROW_HEIGHT_CAP) break;
       if (rect.width > 0 && rect.height > 0) bestFit = el;
       if (el.matches && el.matches('button, [role="button"], a, [role="menuitem"], div[tabindex]')) {
-        return el; // explicitly interactive AND still row-sized -- best case
+        return el;
       }
       el = el.parentElement;
       steps++;
     }
-    return bestFit; // largest still-row-sized ancestor we saw
+    return bestFit;
   }
 
-  // v1.12: category-screen rows (e.g. "Selling or promoting restricted
-  // items") were being skipped on some posts. Root cause is the same class
-  // of bug fixed in v1.9 for "Report post", showing up here differently:
-  // this function ranked candidates by "shortest matching text wins" with a
-  // flat +25-char slack for everyone. Two ways that backfires on this
-  // specific row:
-  //   1. Some post/listing types render a subtitle under the category label
-  //      inside the SAME clickable row (e.g. "...restricted items" plus a
-  //      line like "This includes weapons, drugs, and other regulated
-  //      goods"). That pushes the real row's text past target.length+25, so
-  //      it gets rejected outright -- while a short static duplicate
-  //      elsewhere (an a11y label, a breadcrumb, a stale off-screen clone)
-  //      still fits under the flat threshold and "wins" by being shorter,
-  //      even though it isn't the real target.
-  //   2. Even when the real row DOES fit, ranking by length first (then
-  //      interactive-ness only as a tiebreak on exact-length ties) lets any
-  //      shorter non-interactive text match outrank a real, slightly-longer
-  //      interactive row outright.
-  // Fix: rank by interactive-ness FIRST (an actual button/menuitem/option
-  // beats a static span regardless of length), and only apply the tight
-  // 25-char slack to non-interactive candidates -- interactive rows get a
-  // much larger allowance so a label+subtitle row still matches.
   function findClickableByText(text, avoidPhrases) {
-    // Deliberately search the whole document here, not just inside a dialog
-    // root -- dropdown/context menus (like the one after clicking "...")
-    // are often rendered in their own floating layer outside the post's
-    // dialog element, so scoping this too narrowly hides them entirely.
+    // Search whole document -- floating menus live outside the dialog root.
     const target = text.trim().toLowerCase();
     const avoid = (avoidPhrases || []).map((p) => p.toLowerCase());
     const INTERACTIVE_SELECTOR = 'button, [role="button"], a, [role="menuitem"], [role="radio"], [role="option"]';
@@ -765,20 +669,17 @@ function runReportFlowInPage(steps, confirmWaitMs) {
     const candidates = [];
     let node;
     while ((node = walker.nextNode())) {
-      if (!isVisible(node)) continue; // skip hidden duplicate menus/screens stacked behind the current one
+      if (!isVisible(node)) continue;
       const content = (node.textContent || "").trim().toLowerCase();
       if (!content) continue;
-      if (avoid.some((a) => content.includes(a))) continue; // e.g. skip "Report post to group admins" when looking for "Report post"
+      if (avoid.some((a) => content.includes(a))) continue;
       const isInteractive = !!(node.matches && node.matches(INTERACTIVE_SELECTOR));
       const slack = isInteractive ? 120 : 25;
       if (content === target || (content.includes(target) && content.length <= target.length + slack)) {
         candidates.push({ node, isInteractive, len: node.textContent.trim().length });
       }
     }
-    // Interactive-ness wins outright over length -- a real (if slightly
-    // longer, subtitle-bearing) menu row must beat a shorter static-text
-    // duplicate. Only among candidates of the same interactive-ness do we
-    // fall back to preferring the tightest wrapper around the text.
+    // Interactive-ness wins outright over length.
     candidates.sort((a, b) => {
       if (a.isInteractive !== b.isInteractive) return a.isInteractive ? -1 : 1;
       return a.len - b.len;
@@ -791,9 +692,6 @@ function runReportFlowInPage(steps, confirmWaitMs) {
   }
 
   function findConfirmationSignal() {
-    // Facebook's post-submission screen usually shows a "Done" button and/or
-    // thank-you copy. Exact wording varies by flow/locale, so check a few
-    // common signals rather than relying on just one.
     const doneBtn = findClickableByText("Done");
     if (doneBtn) return true;
 
@@ -812,13 +710,6 @@ function runReportFlowInPage(steps, confirmWaitMs) {
   }
 
   function pageLooksEnforced() {
-    // Facebook's specific "This content isn't available at the moment"
-    // screen (owner restricted the audience, or it's been deleted/actioned)
-    // is a distinct, more useful signal than the generic "unavailable"
-    // catch-all below -- it usually means the item is either already gone
-    // or was never a real listing, so it gets tracked and reported
-    // separately as "enforced / no longer exists" rather than lumped in
-    // with plain not-found/broken-link cases.
     const bodyText = (document.body.innerText || "").toLowerCase();
     const signals = [
       "isn't available at the moment",
@@ -828,11 +719,6 @@ function runReportFlowInPage(steps, confirmWaitMs) {
   }
 
   function pageLooksUnavailable() {
-    // Catches other posts/listings that are gone, private, or already
-    // actioned -- no point hunting for a "..." menu that will never
-    // appear. Checked AFTER pageLooksEnforced() so the more specific
-    // "isn't available at the moment" wording isn't double-counted here
-    // (it's a substring of the generic "isn't available" signal below).
     const bodyText = (document.body.innerText || "").toLowerCase();
     const signals = [
       "isn't available",
@@ -846,13 +732,8 @@ function runReportFlowInPage(steps, confirmWaitMs) {
   }
 
   async function waitForConfirmation(maxWaitMs) {
-    // v1.4: exit the instant "Done" (or the thank-you text) actually shows,
-    // instead of always sitting out the full fixed wait first and only then
-    // checking. That old order meant the tab sat there for the whole
-    // duration even when Done had appeared almost immediately, which read
-    // as "it saw Done but didn't close the tab" -- it was just still
-    // waiting on its timer with a confirmation already on screen. Still
-    // clicks through any intervening "Next" button while it polls.
+    // Exit the instant "Done" (or thank-you text) shows. Still clicks through
+    // any intervening "Next" button while it polls.
     const start = Date.now();
     while (Date.now() - start < maxWaitMs) {
       if (findConfirmationSignal()) return true;
@@ -864,7 +745,7 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       }
       await sleep(200);
     }
-    return findConfirmationSignal(); // one last check right at the deadline
+    return findConfirmationSignal();
   }
 
   async function waitFor(findFn, timeoutMs = 4000, intervalMs = 200) {
@@ -877,13 +758,6 @@ function runReportFlowInPage(steps, confirmWaitMs) {
     return null;
   }
 
-  // v1.3: like waitFor(findClickableByText(step.text)), but if a "Next"
-  // button appears WHILE we're waiting for the real target, click through
-  // it immediately and keep waiting for the target inside the same
-  // timeout window. This is what replaces the old fixed-position "Next"
-  // step -- it no longer matters which screen(s) FB decides to put a Next
-  // button on, and there's no wasted timeout spent on a Next check at a
-  // position where FB never puts one.
   async function waitForStepClickingThroughNext(text, avoidPhrases, timeoutMs, intervalMs = 200) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
@@ -898,6 +772,16 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       await sleep(intervalMs);
     }
     return null;
+  }
+
+  // Buksan ang "..." menu at hintayin itong lumabas. Ginagamit pagkatapos ng
+  // bawat Submit (para sa multi-path runs) at sa simula.
+  async function openMenu() {
+    const moreBtn = await waitFor(findMoreOptionsButton, 7000);
+    if (!moreBtn) return false;
+    await realClick(moreBtn);
+    await sleep(700);
+    return true;
   }
 
   return (async () => {
@@ -921,16 +805,12 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       };
     }
 
-    // Standalone photo permalinks (facebook.com/photo?fbid=...) open in a
-    // lightbox/photo-viewer rather than the full post, and the "..." report
-    // menu isn't available there -- there's a "View Post" link/button that
-    // routes to the actual post page instead. Try it first, short timeout
-    // and optional: on a link that's already a full post, it simply isn't
-    // there and this is a no-op.
+    // Standalone photo permalinks open in a lightbox; there's a "View Post"
+    // link that routes to the actual post instead. Try it first (optional).
     const viewPostBtn = await waitFor(() => findClickableByText("View Post"), 1500);
     if (viewPostBtn) {
       await realClick(viewPostBtn, "View Post");
-      await sleep(900); // let the routed-to post page render before hunting for "..."
+      await sleep(900);
       if (pageLooksEnforced()) {
         return {
           success: false,
@@ -950,8 +830,7 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       }
     }
 
-    const moreBtn = await waitFor(findMoreOptionsButton, 7000);
-    if (!moreBtn) {
+    if (!(await openMenu())) {
       const nowEnforced = pageLooksEnforced();
       const nowUnavailable = !nowEnforced && pageLooksUnavailable();
       return {
@@ -966,13 +845,31 @@ function runReportFlowInPage(steps, confirmWaitMs) {
           : "Could not find the post's '...' menu button on this page.",
       };
     }
-    await realClick(moreBtn);
-    await sleep(700);
 
+    let lastConfirmed = false;
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i];
-      // The search window also absorbs any intervening "Next" screens
-      // (see waitForStepClickingThroughNext).
+
+      // Kung bagong path na ito at hindi pa naka-open ang menu, buksan muli.
+      // (Pagkatapos ng "Submit" + "Done", sarado na ang dialog at kailangan
+      // bumalik sa simula para sa susunod na path.)
+      if (step.newPath && i > 0) {
+        // Isara muna ang "Done" kung meron pa, tapos buksan muli ang menu.
+        const doneBtn = findClickableByText("Done");
+        if (doneBtn) {
+          await realClick(doneBtn, "Done");
+          await sleep(700);
+        }
+        if (!(await openMenu())) {
+          return {
+            success: false,
+            notFound: false,
+            stepLabel: "Open menu (next path)",
+            message: "Could not reopen the '...' menu for the next report path.",
+          };
+        }
+      }
+
       const timeout = 5000;
       const el = await waitForStepClickingThroughNext(step.text, step.avoid, timeout);
 
@@ -986,33 +883,31 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       }
 
       await realClick(el, step.text);
-      await sleep(i === 0 ? 700 : 500);
-    }
+      await sleep(500);
 
-    // As soon as the "Done" confirmation shows up, this returns true right
-    // away so the tab can close without hanging around for the rest of
-    // confirmWaitMs.
-    const confirmed = await waitForConfirmation(confirmWaitMs);
-
-    if (confirmed) {
-      // Best-effort: click "Done" ourselves to close out the "More actions"
-      // dialog cleanly before the tab gets removed. Kept quick since the
-      // tab is about to close regardless.
-      try {
-        const doneBtn = findClickableByText("Done");
-        if (doneBtn) {
-          await realClick(doneBtn, "Done");
+      // Kung "Submit" ang kinlick, hintayin ang confirmation bago magpatuloy
+      // sa susunod na path. Kung wala, tapos na ang run.
+      if (step.text === "Submit") {
+        lastConfirmed = await waitForConfirmation(confirmWaitMs);
+        // Kung ito ang huling path, i-close ang "Done" nang malinis.
+        if (i === steps.length - 1 && lastConfirmed) {
+          try {
+            const doneBtn = findClickableByText("Done");
+            if (doneBtn) await realClick(doneBtn, "Done");
+          } catch (e) {}
         }
-      } catch (e) {}
+        // Kung may susunod pang path, huwag munang isara ang Done -- ang
+        // newPath handling sa taas ang magsasara bago bumukas muli.
+      }
     }
 
     return {
       success: true,
       notFound: false,
-      confirmed,
-      message: confirmed
+      confirmed: lastConfirmed,
+      message: lastConfirmed
         ? `Report submitted -- "Done" confirmation detected.`
-        : `Report flow completed; no "Done" confirmation detected after 5s wait.`,
+        : `Report flow completed; no "Done" confirmation detected after ${confirmWaitMs / 1000}s wait.`,
     };
   })();
 }
