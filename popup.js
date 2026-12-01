@@ -1,9 +1,13 @@
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
-// v1.14: fixed double runOnTab / waitForConfirmation, fixed escaped $ and ${
-// in regexes + template literals, fixed link normalizer.
-// Bawat entry: { label, category, subType }.
+// v1.15: performance pass.
+//  - fast path: querySelectorAll over interactive nodes instead of a
+//    full-document TreeWalker (deep walk only as last resort, capped)
+//  - fixed sleeps replaced with poll-until-present
+//  - cheap visibility check (no per-node getComputedStyle storm)
+//  - 3 concurrent workers, MessageChannel sleep so hidden tabs aren't
+//    clamped to 1s timers
 // ---------------------------------------------------------------------------
 const REPORT_MODES = [
   { label: "Selling restricted items → Tobacco",     category: "Selling or promoting restricted items", subType: "Tobacco" },
@@ -34,9 +38,6 @@ const REPORT_MODES = [
   { label: "Scam / fraud → Pretending to be a business", category: "Scam, fraud or false information", subType: "Pretending to be a business" },
 ];
 
-// Adjust these to match whatever you actually have open -- Marketplace
-// listing pages and normal post permalinks are both covered. Only used
-// when no links are pasted into the textarea.
 const TAB_URL_PATTERNS = [
   "*://www.facebook.com/marketplace/item/*",
   "*://facebook.com/marketplace/item/*",
@@ -46,9 +47,6 @@ const TAB_URL_PATTERNS = [
   "*://facebook.com/permalink.php*",
 ];
 
-// Matches a real FB post/listing link -- used to validate pasted links so
-// obvious junk (wrong domain, profile links, typos) is skipped instantly
-// instead of burning a tab-open + load-wait finding out the hard way.
 const FB_LINK_RE = new RegExp(
   "^https://www\\.facebook\\.com/(" +
     [
@@ -67,14 +65,8 @@ const FB_LINK_RE = new RegExp(
   "i"
 );
 
-// profile.php?id=... -- a profile page, not a post/listing. Never opened;
-// listed in its own box.
 const FB_PROFILE_RE = /^https:\/\/www\.facebook\.com\/profile\.php(\?|$)/i;
 
-// Cleans a pasted line and forces it onto https://www.facebook.com so
-// m.facebook.com / web.facebook.com / protocol-less links validate and open
-// on a host the extension has permission for. Non-Facebook input is
-// returned unchanged (and then fails FB_LINK_RE).
 function normalizeFbLink(raw) {
   let s = raw.trim().replace(/^[<"'(]+|[>"'),.;]+$/g, "");
   if (!/^https?:\/\//i.test(s)) s = "https://" + s.replace(/^\/+/, "");
@@ -89,17 +81,26 @@ function normalizeFbLink(raw) {
   return raw.trim();
 }
 
+// --- tunables --------------------------------------------------------------
+// 3 tabs in parallel is the sweet spot. 4-5 works but FB starts dropping
+// dialog steps; 1 = fully serial (slowest, most reliable).
+const CONCURRENCY = 3;
 const TAB_LOAD_TIMEOUT_MS = 15000;
-const GAP_BETWEEN_TABS_MS = 300;
+const GAP_BETWEEN_TABS_MS = 120;
 const CONFIRM_WAIT_MS = 5000;
+const STEP_TIMEOUT_MS = 5000;
+const MENU_TIMEOUT_MS = 8000;
+const MENU_READY_TIMEOUT_MS = 3500;
+const DEEP_WALK_AFTER_MS = 1200;
 
-let mode = "tabs"; // "tabs" (use already-open tabs) or "links" (open pasted links one at a time)
+let mode = "tabs";
 let queue = [];
-let currentIndex = -1;
+let nextIndex = 0;
+let doneCount = 0;
+let inFlight = 0;
 let stopRequested = false;
 const results = [];
 
-// Pinipili mula sa UI; default = index 0 (Tobacco). -1 = "All modes".
 let selectedMode = 0;
 
 const startBtn = document.getElementById("startBtn");
@@ -122,7 +123,6 @@ const modeSelect = document.getElementById("modeSelect");
 stopBtn.style.display = "none";
 tabInfo.style.display = "none";
 
-// Punuin ang dropdown mula sa REPORT_MODES + "All modes" option.
 if (modeSelect) {
   const allOpt = document.createElement("option");
   allOpt.value = "-1";
@@ -145,7 +145,7 @@ progress.textContent = "Ready. Safe to switch to other tabs while this runs.";
 startBtn.addEventListener("click", startAutoRun);
 stopBtn.addEventListener("click", () => {
   stopRequested = true;
-  progress.textContent = "Stopping after current tab…";
+  progress.textContent = "Stopping after current tabs…";
 });
 
 document.querySelectorAll(".copy-btn").forEach((btn) => {
@@ -167,11 +167,32 @@ document.querySelectorAll(".copy-btn").forEach((btn) => {
   });
 });
 
+// MessageChannel-based sleep. Plain setTimeout gets clamped to ~1s in hidden
+// tabs, which would make every poll interval 5x slower once 3 tabs are open.
 function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+  return new Promise((resolve) => {
+    if (ms <= 0) return resolve();
+    const end = performance.now() + ms;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    const ch = new MessageChannel();
+    const tick = () => {
+      if (done) return;
+      const left = end - performance.now();
+      if (left <= 0) return finish();
+      if (left > 40) ch.port2.postMessage(0);
+      else setTimeout(finish, left);
+    };
+    ch.port1.onmessage = tick;
+    setTimeout(tick, ms);
+    ch.port2.postMessage(0);
+  });
 }
 
-// Splits pasted lines into valid FB post/listing URLs vs. everything else.
 function splitValidLinks(raw) {
   const lines = raw
     .split(/[\r\n,]+/)
@@ -184,13 +205,15 @@ function splitValidLinks(raw) {
     const url = normalizeFbLink(original);
     if (FB_LINK_RE.test(url)) validLinks.push(url);
     else if (FB_PROFILE_RE.test(url)) profileLinks.push(original);
-    else invalidLinks.push(original); // keep exactly what was pasted
+    else invalidLinks.push(original);
   }
   return { validLinks, profileLinks, invalidLinks };
 }
 
 async function startAutoRun() {
-  currentIndex = 0;
+  nextIndex = 0;
+  doneCount = 0;
+  inFlight = 0;
   stopRequested = false;
   results.length = 0;
   logBox.innerHTML = "";
@@ -233,6 +256,9 @@ async function startAutoRun() {
       return;
     }
     queue = tabs.map((t) => ({ url: t.url, tabId: t.id, title: t.title, windowId: t.windowId }));
+    try {
+      await chrome.windows.update(tabs[0].windowId, { focused: true });
+    } catch (e) {}
   }
 
   startBtn.style.display = "none";
@@ -244,10 +270,14 @@ async function startAutoRun() {
   await runLoop();
 }
 
-// Opens a new tab.
-function openTab(url) {
+function updateStatus() {
+  if (tabInfo.style.display === "none") return;
+  tabInfo.textContent = `${doneCount} of ${queue.length} done, ${inFlight} in flight`;
+}
+
+function openTab(url, active) {
   return new Promise((resolve, reject) => {
-    chrome.tabs.create({ url, active: true }, (tab) => {
+    chrome.tabs.create({ url, active: !!active }, (tab) => {
       if (chrome.runtime.lastError || !tab) {
         reject(new Error((chrome.runtime.lastError && chrome.runtime.lastError.message) || "tab creation failed"));
         return;
@@ -257,9 +287,6 @@ function openTab(url) {
   });
 }
 
-// Event-driven replacement for the old flat 5-second sleep. Resolves as
-// soon as Chrome reports the tab's load as "complete" (or after
-// TAB_LOAD_TIMEOUT_MS, whichever comes first).
 function waitForTabComplete(tabId, timeoutMs = TAB_LOAD_TIMEOUT_MS) {
   return new Promise((resolve) => {
     let done = false;
@@ -285,60 +312,72 @@ function waitForTabComplete(tabId, timeoutMs = TAB_LOAD_TIMEOUT_MS) {
 }
 
 async function runLoop() {
-  while (currentIndex < queue.length && !stopRequested) {
-    const item = queue[currentIndex];
-    tabInfo.textContent = `Tab ${currentIndex + 1} of ${queue.length}: ${item.title || item.url}`;
+  const total = queue.length;
+  const workers = [];
+  const n = Math.max(1, Math.min(CONCURRENCY, total));
+  for (let w = 0; w < n; w++) workers.push(workerLoop(total));
+  await Promise.all(workers);
+  finishRun();
+}
+
+async function workerLoop(total) {
+  while (!stopRequested) {
+    const i = nextIndex++;
+    if (i >= total) return;
+    const item = queue[i];
+
+    inFlight++;
+    updateStatus();
+    progress.textContent = `Running report flow… (${doneCount}/${total})`;
 
     let tab;
     if (mode === "links") {
-      progress.textContent = "Opening tab…";
       try {
-        const created = await openTab(item.url);
+        const created = await openTab(item.url, CONCURRENCY === 1);
         await waitForTabComplete(created.id);
         tab = await chrome.tabs.get(created.id);
       } catch (e) {
-        const res = { success: false, notFound: false, stepLabel: "open tab", message: "Could not open tab: " + e.message };
-        logResult({ url: item.url, title: item.url }, res);
-        currentIndex += 1;
+        inFlight--;
+        doneCount++;
+        logResult(
+          { url: item.url, title: item.url },
+          { success: false, notFound: false, stepLabel: "open tab", message: "Could not open tab: " + e.message }
+        );
+        updateStatus();
         continue;
       }
     } else {
       tab = { id: item.tabId, url: item.url, title: item.title, windowId: item.windowId };
-      await chrome.tabs.update(tab.id, { active: true });
-      const win = await chrome.windows.get(tab.windowId);
-      if (!win.focused) {
-        await chrome.windows.update(tab.windowId, { focused: true });
+      if (CONCURRENCY === 1) {
+        try {
+          await chrome.tabs.update(tab.id, { active: true });
+        } catch (e) {}
       }
     }
 
-    progress.textContent = "Running report flow…";
-    const res = await runOnTab(tab);
+    let res;
+    try {
+      res = await runOnTab(tab);
+    } catch (e) {
+      res = { success: false, notFound: false, stepLabel: "injection", message: e.message };
+    }
     logResult({ url: tab.url || item.url, title: tab.title || item.url }, res);
 
-    // Every tab closes after processing EXCEPT enforced pages ("Content
-    // isn't available"), which are left open for manual review.
     if (!res.enforced) {
       try {
         await chrome.tabs.remove(tab.id);
-      } catch (e) {
-        // tab may have already been closed manually -- safe to ignore
-      }
+      } catch (e) {}
     }
 
-    currentIndex += 1;
+    inFlight--;
+    doneCount++;
+    updateStatus();
 
-    if (currentIndex < queue.length && !stopRequested) {
-      progress.textContent = "Waiting before next tab…";
-      await sleep(GAP_BETWEEN_TABS_MS);
-    }
+    if (!stopRequested && nextIndex < total) await sleep(GAP_BETWEEN_TABS_MS);
   }
-
-  finishRun();
 }
 
 async function runOnTab(tab) {
-  // Buuin ang step list base sa piniling mode.
-  // "All modes" (-1): i-loop lahat ng path. Kung isa lang: isang path lang.
   const paths =
     selectedMode < 0
       ? REPORT_MODES.map((m) => [m.category, m.subType])
@@ -352,16 +391,21 @@ async function runOnTab(tab) {
     steps.push({ text: "Submit" });
   }
 
-  try {
-    const [{ result }] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: runReportFlowInPage,
-      args: [steps, CONFIRM_WAIT_MS],
-    });
-    return result;
-  } catch (e) {
-    return { success: false, notFound: false, stepLabel: "injection", message: e.message };
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const [{ result }] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: runReportFlowInPage,
+        args: [steps, CONFIRM_WAIT_MS],
+      });
+      return result;
+    } catch (e) {
+      lastErr = e;
+      await sleep(250);
+    }
   }
+  return { success: false, notFound: false, stepLabel: "injection", message: lastErr ? lastErr.message : "injection failed" };
 }
 
 function logResult(tab, res) {
@@ -460,12 +504,31 @@ function finishRun() {
 }
 
 // ---------------------------------------------------------------------------
-// Injected into each Facebook tab. Must be fully self-contained (no
-// references to outer scope) since chrome.scripting serializes it.
+// Injected into each Facebook tab. Fully self-contained.
 // ---------------------------------------------------------------------------
 function runReportFlowInPage(steps, confirmWaitMs) {
   function sleep(ms) {
-    return new Promise((r) => setTimeout(r, ms));
+    return new Promise((resolve) => {
+      if (ms <= 0) return resolve();
+      const end = performance.now() + ms;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      const ch = new MessageChannel();
+      const tick = () => {
+        if (done) return;
+        const left = end - performance.now();
+        if (left <= 0) return finish();
+        if (left > 40) ch.port2.postMessage(0);
+        else setTimeout(finish, left);
+      };
+      ch.port1.onmessage = tick;
+      setTimeout(tick, ms);
+      ch.port2.postMessage(0);
+    });
   }
 
   function textMatches(el, expected) {
@@ -476,15 +539,32 @@ function runReportFlowInPage(steps, confirmWaitMs) {
     return t.includes(exp) || exp.includes(t);
   }
 
+  function isVisible(el) {
+    if (!el || !el.isConnected || el.hidden) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 1 && rect.height > 1;
+  }
+
+  function getSearchRoot() {
+    const dialogs = document.querySelectorAll('[role="dialog"]');
+    if (dialogs.length) return dialogs[dialogs.length - 1];
+    return document.body;
+  }
+
+  const INTERACTIVE_SELECTOR =
+    'button, [role="button"], a, [role="menuitem"], [role="radio"], [role="option"], [role="tab"]';
+
   async function realClick(matchedEl, expectedText) {
-    // Scroll the match into view, find whatever element is actually stacked
-    // on top at that screen position (what a real click would hit), and click
-    // that. Coordinate lookup can land on a neighbouring row if the list
-    // shifts, so only trust it when its text still matches; else fall back.
-    try {
-      matchedEl.scrollIntoView({ block: "center", inline: "center" });
-    } catch (e) {}
-    await sleep(200);
+    const r0 = matchedEl.getBoundingClientRect();
+    const inView = r0.top >= 0 && r0.left >= 0 && r0.bottom <= window.innerHeight && r0.right <= window.innerWidth;
+    if (!inView) {
+      try {
+        matchedEl.scrollIntoView({ block: "center", inline: "center" });
+      } catch (e) {}
+      await sleep(60);
+    }
 
     const rect = matchedEl.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
@@ -495,52 +575,23 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       const topHit = document.elementFromPoint(cx, cy);
       if (topHit) {
         const candidate = rowSizedClickTarget(topHit);
-        if (!expectedText || textMatches(candidate, expectedText)) {
-          target = candidate;
-        }
+        if (!expectedText || textMatches(candidate, expectedText)) target = candidate;
       }
     }
-
     fireClick(target);
   }
 
   function fireClick(el) {
-    // A plain el.click() only fires "click". Some FB rows are wired to
-    // pointerdown/mousedown, so dispatch the full real-interaction sequence
-    // at the element's on-screen position.
     const rect = el.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     const base = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0 };
-
     try { el.dispatchEvent(new PointerEvent("pointerdown", { ...base, pointerId: 1, pointerType: "mouse" })); } catch (e) {}
     el.dispatchEvent(new MouseEvent("mousedown", base));
     try { el.dispatchEvent(new PointerEvent("pointerup", { ...base, pointerId: 1, pointerType: "mouse" })); } catch (e) {}
     el.dispatchEvent(new MouseEvent("mouseup", base));
     el.dispatchEvent(new MouseEvent("click", base));
     try { el.click(); } catch (e) {}
-  }
-
-  function isVisible(el) {
-    if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return false;
-    const style = window.getComputedStyle(el);
-    if (style.visibility === "hidden" || style.display === "none") return false;
-    if (typeof el.checkVisibility === "function") {
-      if (!el.checkVisibility({ checkVisibilityCSS: true })) return false;
-    }
-    if (el.offsetParent === null && style.position !== "fixed") return false;
-    if (rect.width <= 1 && rect.height <= 1) return false; // visually-hidden 1x1px
-    return true;
-  }
-
-  function getSearchRoot() {
-    // If a modal (post lightbox) is open, search only inside it -- otherwise a
-    // hidden/background copy of the same post behind the modal can match first.
-    const dialogs = document.querySelectorAll('[role="dialog"]');
-    if (dialogs.length) return dialogs[dialogs.length - 1];
-    return document.body;
   }
 
   const MORE_LABEL_RE = /more options|actions for this post|more actions|post options/i;
@@ -557,7 +608,6 @@ function runReportFlowInPage(steps, confirmWaitMs) {
     const scope = getSearchRoot();
     const scopes = scope === document.body ? [document] : [scope, document];
 
-    // Tier 1: svg[aria-label] matching one of FB's known menu-button labels.
     for (const s of scopes) {
       const svgs = s.querySelectorAll("svg[aria-label]");
       for (const svg of svgs) {
@@ -568,7 +618,6 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       }
     }
 
-    // Tier 2: aria-label on the clickable element itself.
     for (const s of scopes) {
       const labeled = s.querySelectorAll("[aria-label]");
       for (const el of labeled) {
@@ -580,7 +629,6 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       }
     }
 
-    // Tier 3: <svg><title>More options</title></svg> pattern.
     for (const s of scopes) {
       const svgs = s.querySelectorAll("svg");
       for (const svg of svgs) {
@@ -592,28 +640,22 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       }
     }
 
-    // Tier 4: glyph-based -- small, roughly-square icon-only button whose svg
-    // is built from three dots/circles.
     {
       const candidates = scope.querySelectorAll('button, [role="button"], div[tabindex]');
       for (const btn of candidates) {
         if (!isVisible(btn)) continue;
         const rect = btn.getBoundingClientRect();
         if (rect.width < 12 || rect.width > 56 || rect.height < 12 || rect.height > 56) continue;
-        if (Math.abs(rect.width - rect.height) > 12) continue; // roughly square
-        const text = (btn.textContent || "").trim();
-        if (text.length > 2) continue; // icon-only
-        const innerSvg = btn.querySelector("svg");
-        if (svgLooksLikeDots(innerSvg)) return btn;
+        if (Math.abs(rect.width - rect.height) > 12) continue;
+        if ((btn.textContent || "").trim().length > 2) continue;
+        if (svgLooksLikeDots(btn.querySelector("svg"))) return btn;
       }
     }
 
-    // Tier 5: aria-haspopup="menu" -- React menu triggers often marked this
-    // way even when the aria-label is missing. Prefer smallest/closest.
     {
-      const candidates = Array.from(scope.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="true"]')).filter(
-        (el) => isVisible(el)
-      );
+      const candidates = Array.from(
+        scope.querySelectorAll('[aria-haspopup="menu"], [aria-haspopup="true"]')
+      ).filter((el) => isVisible(el));
       if (candidates.length) {
         candidates.sort((a, b) => {
           const ra = a.getBoundingClientRect();
@@ -624,13 +666,11 @@ function runReportFlowInPage(steps, confirmWaitMs) {
       }
     }
 
-    // Tier 6: last resort -- rightmost empty-text icon button in the header.
     if (scope !== document.body) {
       const header = scope.querySelector('[role="banner"], header') || scope;
-      const headerButtons = Array.from(header.querySelectorAll('button, [role="button"], div[tabindex]')).filter((b) => {
-        if (!isVisible(b)) return false;
-        return (b.textContent || "").trim().length === 0;
-      });
+      const headerButtons = Array.from(
+        header.querySelectorAll('button, [role="button"], div[tabindex]')
+      ).filter((b) => isVisible(b) && (b.textContent || "").trim().length === 0);
       if (headerButtons.length) {
         headerButtons.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
         return headerButtons[0];
@@ -641,114 +681,132 @@ function runReportFlowInPage(steps, confirmWaitMs) {
   }
 
   function rowSizedClickTarget(node) {
-    // Climb from the matched text looking for the row's clickable wrapper, but
-    // never climb past something row-sized (90px cap).
     const ROW_HEIGHT_CAP = 90;
     let el = node;
     let bestFit = node;
-    let steps = 0;
-    while (el && steps < 8) {
+    let hops = 0;
+    while (el && hops < 8) {
       const rect = el.getBoundingClientRect();
       if (rect.height > ROW_HEIGHT_CAP) break;
       if (rect.width > 0 && rect.height > 0) bestFit = el;
-      if (el.matches && el.matches('button, [role="button"], a, [role="menuitem"], div[tabindex]')) {
-        return el;
-      }
+      if (el.matches && el.matches('button, [role="button"], a, [role="menuitem"], div[tabindex]')) return el;
       el = el.parentElement;
-      steps++;
+      hops++;
     }
     return bestFit;
   }
 
-  function findClickableByText(text, avoidPhrases) {
-    // Search whole document -- floating menus live outside the dialog root.
+  // Fast path: only interactive nodes, no full-document walk. This is the
+  // hot loop -- it runs several times a second per tab.
+  function fastFind(text, avoidPhrases) {
     const target = text.trim().toLowerCase();
     const avoid = (avoidPhrases || []).map((p) => p.toLowerCase());
-    const INTERACTIVE_SELECTOR = 'button, [role="button"], a, [role="menuitem"], [role="radio"], [role="option"]';
+    const maxLen = target.length + 120;
+    const scope = getSearchRoot();
+    const scopes = scope === document.body ? [document.body] : [scope, document.body];
+
+    for (const s of scopes) {
+      const hits = [];
+      for (const el of s.querySelectorAll(INTERACTIVE_SELECTOR)) {
+        const raw = el.textContent;
+        if (!raw) continue;
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.length > maxLen) continue;
+        const lc = trimmed.toLowerCase();
+        if (avoid.some((a) => lc.includes(a))) continue;
+        if (lc === target) hits.push([0, el]);
+        else if (lc.includes(target)) hits.push([lc.length, el]);
+      }
+      if (!hits.length) continue;
+      hits.sort((a, b) => a[0] - b[0]);
+      for (const [, el] of hits) {
+        if (!isVisible(el)) continue;
+        const clickable = rowSizedClickTarget(el);
+        return isVisible(clickable) ? clickable : el;
+      }
+    }
+    return null;
+  }
+
+  // Last resort only: full walk, capped so a huge feed can't stall the frame.
+  function deepFind(text, avoidPhrases) {
+    const target = text.trim().toLowerCase();
+    const avoid = (avoidPhrases || []).map((p) => p.toLowerCase());
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
     const candidates = [];
     let node;
-    while ((node = walker.nextNode())) {
+    let visited = 0;
+    while ((node = walker.nextNode()) && visited < 6000) {
+      visited++;
       if (!isVisible(node)) continue;
       const content = (node.textContent || "").trim().toLowerCase();
-      if (!content) continue;
+      if (!content || content.length > target.length + 120) continue;
       if (avoid.some((a) => content.includes(a))) continue;
-      const isInteractive = !!(node.matches && node.matches(INTERACTIVE_SELECTOR));
-      const slack = isInteractive ? 120 : 25;
-      if (content === target || (content.includes(target) && content.length <= target.length + slack)) {
-        candidates.push({ node, isInteractive, len: node.textContent.trim().length });
+      if (content === target || content.includes(target)) {
+        candidates.push([content === target ? 0 : content.length, node]);
       }
     }
-    // Interactive-ness wins outright over length.
-    candidates.sort((a, b) => {
-      if (a.isInteractive !== b.isInteractive) return a.isInteractive ? -1 : 1;
-      return a.len - b.len;
-    });
-    for (const { node: el } of candidates) {
+    candidates.sort((a, b) => a[0] - b[0]);
+    for (const [, el] of candidates) {
       const clickable = rowSizedClickTarget(el);
       if (isVisible(clickable)) return clickable;
     }
     return null;
   }
 
-  function findConfirmationSignal() {
-    const doneBtn = findClickableByText("Done");
-    if (doneBtn) return true;
+  function findClickableByText(text, avoidPhrases, allowDeep) {
+    const hit = fastFind(text, avoidPhrases);
+    if (hit || !allowDeep) return hit;
+    return deepFind(text, avoidPhrases);
+  }
 
-    const phrases = [
-      "thanks for your report",
-      "thank you for your report",
-      "we've received your report",
-      "we have received your report",
-      "your report has been submitted",
-      "thanks for letting us know",
-      "thank you for letting us know",
-      "submitted to facebook for review",
-    ];
+  function findDoneButton() {
+    const scope = getSearchRoot();
+    for (const el of scope.querySelectorAll('button, [role="button"]')) {
+      if (/^done$/i.test((el.textContent || "").trim()) && isVisible(el)) return el;
+    }
+    return null;
+  }
+
+  let lastPhraseScan = 0;
+  function bodyHasConfirmationPhrase() {
+    const now = Date.now();
+    if (now - lastPhraseScan < 300) return false;
+    lastPhraseScan = now;
     const bodyText = (document.body.innerText || "").toLowerCase();
-    return phrases.some((p) => bodyText.includes(p));
+    return (
+      bodyText.includes("thanks for your report") ||
+      bodyText.includes("thank you for your report") ||
+      bodyText.includes("received your report") ||
+      bodyText.includes("your report has been submitted") ||
+      bodyText.includes("letting us know") ||
+      bodyText.includes("submitted to facebook for review")
+    );
+  }
+
+  function findConfirmationSignal() {
+    if (findDoneButton()) return true;
+    return bodyHasConfirmationPhrase();
   }
 
   function pageLooksEnforced() {
-    const bodyText = (document.body.innerText || "").toLowerCase();
-    const signals = [
-      "isn't available at the moment",
-      "isnt available at the moment",
-    ];
-    return signals.some((s) => bodyText.includes(s));
+    const t = (document.body.innerText || "").toLowerCase();
+    return t.includes("isn't available at the moment") || t.includes("isnt available at the moment");
   }
 
   function pageLooksUnavailable() {
-    const bodyText = (document.body.innerText || "").toLowerCase();
-    const signals = [
-      "isn't available",
-      "isnt available",
-      "the link you followed may be broken",
-      "page not found",
-      "sorry, something went wrong",
-      "we're working on getting this fixed",
-    ];
-    return signals.some((s) => bodyText.includes(s));
+    const t = (document.body.innerText || "").toLowerCase();
+    return (
+      t.includes("isn't available") ||
+      t.includes("isnt available") ||
+      t.includes("the link you followed may be broken") ||
+      t.includes("page not found") ||
+      t.includes("sorry, something went wrong") ||
+      t.includes("we're working on getting this fixed")
+    );
   }
 
-  async function waitForConfirmation(maxWaitMs) {
-    // Exit the instant "Done" (or thank-you text) shows. Still clicks through
-    // any intervening "Next" button while it polls.
-    const start = Date.now();
-    while (Date.now() - start < maxWaitMs) {
-      if (findConfirmationSignal()) return true;
-      const nextBtn = findClickableByText("Next");
-      if (nextBtn) {
-        await realClick(nextBtn, "Next");
-        await sleep(400);
-        continue;
-      }
-      await sleep(200);
-    }
-    return findConfirmationSignal();
-  }
-
-  async function waitFor(findFn, timeoutMs = 4000, intervalMs = 200) {
+  async function waitFor(findFn, timeoutMs = 4000, intervalMs = 80) {
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       const el = findFn();
@@ -758,73 +816,83 @@ function runReportFlowInPage(steps, confirmWaitMs) {
     return null;
   }
 
-  async function waitForStepClickingThroughNext(text, avoidPhrases, timeoutMs, intervalMs = 200) {
+  async function waitForConfirmation(maxWaitMs) {
     const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      const el = findClickableByText(text, avoidPhrases);
-      if (el) return el;
-      const nextBtn = findClickableByText("Next");
+    while (Date.now() - start < maxWaitMs) {
+      if (findConfirmationSignal()) return true;
+      const nextBtn = fastFind("Next");
       if (nextBtn) {
         await realClick(nextBtn, "Next");
-        await sleep(400);
+        await sleep(120);
         continue;
       }
-      await sleep(intervalMs);
+      await sleep(80);
+    }
+    return findConfirmationSignal();
+  }
+
+  async function waitForStep(text, avoidPhrases, timeoutMs) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const deep = Date.now() - start > 1200;
+      const el = findClickableByText(text, avoidPhrases, deep);
+      if (el) return el;
+      const nextBtn = fastFind("Next");
+      if (nextBtn) {
+        await realClick(nextBtn, "Next");
+        await sleep(120);
+        continue;
+      }
+      await sleep(80);
     }
     return null;
   }
 
-  // Buksan ang "..." menu at hintayin itong lumabas. Ginagamit pagkatapos ng
-  // bawat Submit (para sa multi-path runs) at sa simula.
+  // Opens the "..." menu and returns only once the menu actually shows a
+  // report entry -- no blind 700ms sleep.
   async function openMenu() {
-    const moreBtn = await waitFor(findMoreOptionsButton, 7000);
+    const moreBtn = await waitFor(findMoreOptionsButton, 8000, 120);
     if (!moreBtn) return false;
     await realClick(moreBtn);
-    await sleep(700);
-    return true;
+    const ready = await waitFor(() => fastFind("Report post", ["report post to group admins"]), 3500);
+    return !!ready;
   }
 
   return (async () => {
-    await sleep(500); // let the SPA finish its own initial render pass
+    // Wait for the SPA to be interactive rather than a flat 500ms sleep.
+    await waitFor(
+      () => (document.readyState === "interactive" || document.readyState === "complete" ? document.body : null),
+      8000,
+      50
+    );
 
     if (pageLooksEnforced()) {
       return {
-        success: false,
-        notFound: false,
-        enforced: true,
-        stepLabel: "page check",
+        success: false, notFound: false, enforced: true, stepLabel: "page check",
         message: "Content isn't available -- owner restricted who can see it, or it's been deleted. Likely already enforced or never existed.",
       };
     }
     if (pageLooksUnavailable()) {
       return {
-        success: false,
-        notFound: true,
-        stepLabel: "page check",
+        success: false, notFound: true, stepLabel: "page check",
         message: "Post looks unavailable (deleted, private, or already actioned).",
       };
     }
 
-    // Standalone photo permalinks open in a lightbox; there's a "View Post"
-    // link that routes to the actual post instead. Try it first (optional).
-    const viewPostBtn = await waitFor(() => findClickableByText("View Post"), 1500);
+    // Photo permalinks open in a lightbox; "View Post" routes to the real post.
+    const viewPostBtn = await waitFor(() => fastFind("View Post"), 1200);
     if (viewPostBtn) {
       await realClick(viewPostBtn, "View Post");
-      await sleep(900);
+      await waitFor(findMoreOptionsButton, 3000, 100);
       if (pageLooksEnforced()) {
         return {
-          success: false,
-          notFound: false,
-          enforced: true,
-          stepLabel: "page check",
+          success: false, notFound: false, enforced: true, stepLabel: "page check",
           message: "Content isn't available after following 'View Post' -- owner restricted who can see it, or it's been deleted. Likely already enforced or never existed.",
         };
       }
       if (pageLooksUnavailable()) {
         return {
-          success: false,
-          notFound: true,
-          stepLabel: "page check",
+          success: false, notFound: true, stepLabel: "page check",
           message: "Post looks unavailable after following 'View Post' (deleted, private, or already actioned).",
         };
       }
@@ -850,54 +918,40 @@ function runReportFlowInPage(steps, confirmWaitMs) {
     for (let i = 0; i < steps.length; i++) {
       const step = steps[i];
 
-      // Kung bagong path na ito at hindi pa naka-open ang menu, buksan muli.
-      // (Pagkatapos ng "Submit" + "Done", sarado na ang dialog at kailangan
-      // bumalik sa simula para sa susunod na path.)
       if (step.newPath && i > 0) {
-        // Isara muna ang "Done" kung meron pa, tapos buksan muli ang menu.
-        const doneBtn = findClickableByText("Done");
+        const doneBtn = findDoneButton();
         if (doneBtn) {
           await realClick(doneBtn, "Done");
-          await sleep(700);
+          await waitFor(() => !findDoneButton(), 1500, 60);
         }
         if (!(await openMenu())) {
           return {
-            success: false,
-            notFound: false,
-            stepLabel: "Open menu (next path)",
+            success: false, notFound: false, stepLabel: "Open menu (next path)",
             message: "Could not reopen the '...' menu for the next report path.",
           };
         }
       }
 
-      const timeout = 5000;
-      const el = await waitForStepClickingThroughNext(step.text, step.avoid, timeout);
-
+      const el = await waitForStep(step.text, step.avoid, STEP_TIMEOUT_MS);
       if (!el) {
         return {
-          success: false,
-          notFound: false,
-          stepLabel: step.text,
-          message: `Could not find "${step.text}" on screen after ${timeout / 1000} seconds.`,
+          success: false, notFound: false, stepLabel: step.text,
+          message: `Could not find "${step.text}" on screen after ${STEP_TIMEOUT_MS / 1000} seconds.`,
         };
       }
 
       await realClick(el, step.text);
-      await sleep(500);
 
-      // Kung "Submit" ang kinlick, hintayin ang confirmation bago magpatuloy
-      // sa susunod na path. Kung wala, tapos na ang run.
       if (step.text === "Submit") {
         lastConfirmed = await waitForConfirmation(confirmWaitMs);
-        // Kung ito ang huling path, i-close ang "Done" nang malinis.
         if (i === steps.length - 1 && lastConfirmed) {
           try {
-            const doneBtn = findClickableByText("Done");
+            const doneBtn = findDoneButton();
             if (doneBtn) await realClick(doneBtn, "Done");
           } catch (e) {}
         }
-        // Kung may susunod pang path, huwag munang isara ang Done -- ang
-        // newPath handling sa taas ang magsasara bago bumukas muli.
+      } else {
+        await sleep(60); // let React swap the row before the next lookup
       }
     }
 
